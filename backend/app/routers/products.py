@@ -235,6 +235,10 @@ async def bulk_delete_products(
             )
             if bs is None or bs.quantity > 0:
                 continue
+        # Clean up branch stock rows for this product to avoid FK violations
+        db.query(models.BranchStock).filter(
+            models.BranchStock.product_id == pid
+        ).delete()
         db.delete(product)
         deleted += 1
     db.commit()

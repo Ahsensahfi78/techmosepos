@@ -130,6 +130,11 @@ def update_product(
 
 def delete_product(db: Session, product_id: int) -> None:
     product = get_product(db, product_id)
+    # Delete all branch stock rows for this product first to avoid
+    # foreign key constraint violations (PRAGMA foreign_keys = ON).
+    db.query(models.BranchStock).filter(
+        models.BranchStock.product_id == product_id
+    ).delete()
     db.delete(product)
     db.commit()
 

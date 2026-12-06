@@ -113,7 +113,7 @@ async def restore_backup(
 
 @router.get("/export/products")
 def export_products_csv(
-    _: models.User = Depends(require_permission("export.view")),
+    _: models.User = Depends(require_permission("tools.view")),
 ):
     from ..database import SessionLocal
 
@@ -168,47 +168,6 @@ def export_products_csv(
     )
 
 
-def _resolve_import_branch(
-    db: Session,
-    current: models.User,
-    branch_id: int | None,
-) -> int | None:
-    """Resolve and validate the target branch for product import.
-
-    - Admins/super_admins: may import to any branch (or None for global import).
-    - Branch-scoped users: may only import to their own branch; if a branch_id
-      was explicitly provided, it must match their resolved branch.
-    Returns the target branch_id, or None for admin global import.
-    """
-    is_admin = current.role in ("super_admin", "admin")
-
-    if branch_id is not None:
-        if not is_admin:
-            # Branch-scoped user explicitly chose a branch — verify it matches theirs
-            user_branch_row = (
-                db.query(models.Branch)
-                .filter(models.Branch.code.ilike(current.branch or ""))
-                .first()
-            )
-            user_branch_id = user_branch_row.id if user_branch_row else None
-            if user_branch_id is None or branch_id != user_branch_id:
-                raise HTTPException(
-                    status_code=403,
-                    detail="Cannot import products to another branch",
-                )
-        return branch_id
-
-    # No explicit branch_id provided
-    if is_admin:
-        return None  # Admin global import — no stock seeding
-
-    # Branch-scoped user without explicit branch — resolve from their account
-    branch_row = (
-        db.query(models.Branch).filter(models.Branch.code.ilike(current.branch or "")).first()
-    )
-    return branch_row.id if branch_row else None
-
-
 @router.post("/import/products", response_model=dict)
 async def import_products_csv(
     file: UploadFile,
@@ -216,21 +175,45 @@ async def import_products_csv(
     db: Session = Depends(get_db),
     current: models.User = Depends(require_permission("product.manage")),
 ):
-    # Resolve and enforce target branch server-side
-    target_branch_id = _resolve_import_branch(db, current, branch_id)
-
     data = (await file.read()).decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(data))
     if reader.fieldnames is None or "name" not in reader.fieldnames:
         raise HTTPException(status_code=400, detail="CSV must include a 'name' column")
+    # Resolve and enforce target branch server-side
+    is_admin = current.role in ("super_admin", "admin")
+    if branch_id is not None and not is_admin:
+        # Branch-scoped user explicitly chose a branch — verify it matches theirs
+        user_branch_id = _resolve_user_branch(db, current)
+        if user_branch_id is None or branch_id != user_branch_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Cannot import products to another branch",
+            )
+        target_branch_id = branch_id
+    elif is_admin:
+        target_branch_id = branch_id  # admin: any branch or None (global)
+    else:
+        # Branch-scoped user without explicit branch — resolve from their account
+        target_branch_id = _resolve_user_branch(db, current)
+        # If user has no branch, allow global import (no stock seeding)
+    if target_branch_id is not None and db.get(models.Branch, target_branch_id) is None:
+        raise HTTPException(status_code=400, detail="Branch not found")
     created = 0
     updated = 0
-    stock_deltas: dict[int, int] = {}  # product_id -> qty for target branch
+    assigned = 0
     for row_num, line in enumerate(reader, start=2):
         name = (line.get("name") or "").strip()
         if not name:
             continue
+        csv_sku = (line.get("sku") or "").strip() or None
+        csv_barcode = (line.get("barcode") or "").strip() or None
+        # Match an existing product by name, then SKU, then barcode so a
+        # re-imported product is reused instead of duplicated.
         product = db.query(models.Product).filter(models.Product.name == name).first()
+        if product is None and csv_sku:
+            product = db.query(models.Product).filter(models.Product.sku == csv_sku).first()
+        if product is None and csv_barcode:
+            product = db.query(models.Product).filter(models.Product.barcode == csv_barcode).first()
         is_new = product is None
         if is_new:
             product = models.Product(name=name)
@@ -266,48 +249,89 @@ async def import_products_csv(
             cost = _opt_float(line.get("cost_price"))
             if cost is not None:
                 product.cost_price = cost
-            # Stock is managed exclusively through StockService per (product, branch).
-            # Seed opening stock in the target branch if a stock value is provided.
-            import_stock = _opt_int(line.get("stock"))
-            if import_stock is not None and import_stock > 0 and target_branch_id is not None:
-                stock_deltas[product.id] = stock_deltas.get(product.id, 0) + import_stock
+            # NOTE: product.stock is NOT written directly here. Stock is managed
+            # exclusively through StockService per (product, branch). CSV import
+            # updates product metadata only; stock levels must be set via the
+            # restock/adjustment endpoints for the appropriate branch.
             product.min_stock = int(line.get("min_stock") or 0 or product.min_stock or 0)
             months = _opt_int(line.get("warranty_months"))
             if months is not None:
                 product.warranty_months = months
             if line.get("track_imei") in {"1", "true", "yes", "True", "Yes"}:
                 product.track_imei = True
+            if target_branch_id is not None:
+                db.flush()
+                if _assign_to_branch(
+                    db, product, target_branch_id, _opt_int(line.get("stock")), current.id
+                ):
+                    assigned += 1
         except (ValueError, TypeError):
             db.rollback()
             raise HTTPException(
                 status_code=400, detail=f"Bad numeric value in row for '{name}'"
             )
-
-    # Seed opening stock in the target branch via StockService (single write path)
-    if stock_deltas and target_branch_id is not None:
-        StockService.adjustment(
-            db=db,
-            branch_id=target_branch_id,
-            deltas=stock_deltas,
-            reference_type="backup.import_products",
-            reference_id=None,
-            user_id=current.id,
-            reason="import_opening_stock",
-            note="Opening stock seeded from product CSV import",
-            allow_negative=False,
-        )
-
     AuditLogRepository(db).log(
         action="backup.import_products",
         entity_type="product",
         user_id=current.id,
         details=(
             f"Imported products CSV from '{file.filename}' "
-            f"({created} created, {updated} updated) "
-            f"branch_id={target_branch_id}"
+            f"({created} created, {updated} updated, {assigned} assigned to branch)"
         ),
     )
-    return {"success": True, "created": created, "updated": updated}
+    return {
+        "success": True,
+        "created": created,
+        "updated": updated,
+        "assigned": assigned,
+    }
+
+
+def _resolve_user_branch(db: Session, current: models.User) -> int | None:
+    if current.role in ("super_admin", "admin") or not current.branch:
+        return None
+    row = (
+        db.query(models.Branch)
+        .filter(models.Branch.code.ilike(current.branch))
+        .first()
+    )
+    return row.id if row else None
+
+
+def _assign_to_branch(
+    db: Session,
+    product: models.Product,
+    branch_id: int,
+    stock: int | None,
+    user_id: int,
+) -> bool:
+    """Make the product visible in the branch. Returns True if newly assigned.
+
+    A product already stocked in the branch keeps its quantity; a new
+    assignment starts at the CSV stock value (movement goes through StockService).
+    """
+    row = (
+        db.query(models.BranchStock)
+        .filter(
+            models.BranchStock.product_id == product.id,
+            models.BranchStock.branch_id == branch_id,
+        )
+        .first()
+    )
+    if row is not None:
+        return False
+    db.add(models.BranchStock(product_id=product.id, branch_id=branch_id, quantity=0))
+    db.flush()
+    if stock and stock > 0:
+        StockService.adjustment(
+            db,
+            branch_id=branch_id,
+            deltas={product.id: stock},
+            reference_type="csv_import",
+            user_id=user_id,
+            reason="CSV import",
+        )
+    return True
 
 
 def _opt_float(value) -> float | None:

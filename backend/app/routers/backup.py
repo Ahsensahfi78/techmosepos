@@ -3,7 +3,7 @@ import io
 import sqlite3
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -168,18 +168,64 @@ def export_products_csv(
     )
 
 
+def _resolve_import_branch(
+    db: Session,
+    current: models.User,
+    branch_id: int | None,
+) -> int | None:
+    """Resolve and validate the target branch for product import.
+
+    - Admins/super_admins: may import to any branch (or None for global import).
+    - Branch-scoped users: may only import to their own branch; if a branch_id
+      was explicitly provided, it must match their resolved branch.
+    Returns the target branch_id, or None for admin global import.
+    """
+    is_admin = current.role in ("super_admin", "admin")
+
+    if branch_id is not None:
+        if not is_admin:
+            # Branch-scoped user explicitly chose a branch — verify it matches theirs
+            user_branch_row = (
+                db.query(models.Branch)
+                .filter(models.Branch.code.ilike(current.branch or ""))
+                .first()
+            )
+            user_branch_id = user_branch_row.id if user_branch_row else None
+            if user_branch_id is None or branch_id != user_branch_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Cannot import products to another branch",
+                )
+        return branch_id
+
+    # No explicit branch_id provided
+    if is_admin:
+        return None  # Admin global import — no stock seeding
+
+    # Branch-scoped user without explicit branch — resolve from their account
+    branch_row = (
+        db.query(models.Branch).filter(models.Branch.code.ilike(current.branch or "")).first()
+    )
+    return branch_row.id if branch_row else None
+
+
 @router.post("/import/products", response_model=dict)
 async def import_products_csv(
     file: UploadFile,
+    branch_id: int | None = Form(default=None),
     db: Session = Depends(get_db),
     current: models.User = Depends(require_permission("product.manage")),
 ):
+    # Resolve and enforce target branch server-side
+    target_branch_id = _resolve_import_branch(db, current, branch_id)
+
     data = (await file.read()).decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(data))
     if reader.fieldnames is None or "name" not in reader.fieldnames:
         raise HTTPException(status_code=400, detail="CSV must include a 'name' column")
     created = 0
     updated = 0
+    stock_deltas: dict[int, int] = {}  # product_id -> qty for target branch
     for row_num, line in enumerate(reader, start=2):
         name = (line.get("name") or "").strip()
         if not name:
@@ -220,10 +266,11 @@ async def import_products_csv(
             cost = _opt_float(line.get("cost_price"))
             if cost is not None:
                 product.cost_price = cost
-            # NOTE: product.stock is NOT written directly here. Stock is managed
-            # exclusively through StockService per (product, branch). CSV import
-            # updates product metadata only; stock levels must be set via the
-            # restock/adjustment endpoints for the appropriate branch.
+            # Stock is managed exclusively through StockService per (product, branch).
+            # Seed opening stock in the target branch if a stock value is provided.
+            import_stock = _opt_int(line.get("stock"))
+            if import_stock is not None and import_stock > 0 and target_branch_id is not None:
+                stock_deltas[product.id] = stock_deltas.get(product.id, 0) + import_stock
             product.min_stock = int(line.get("min_stock") or 0 or product.min_stock or 0)
             months = _opt_int(line.get("warranty_months"))
             if months is not None:
@@ -235,13 +282,29 @@ async def import_products_csv(
             raise HTTPException(
                 status_code=400, detail=f"Bad numeric value in row for '{name}'"
             )
+
+    # Seed opening stock in the target branch via StockService (single write path)
+    if stock_deltas and target_branch_id is not None:
+        StockService.adjustment(
+            db=db,
+            branch_id=target_branch_id,
+            deltas=stock_deltas,
+            reference_type="backup.import_products",
+            reference_id=None,
+            user_id=current.id,
+            reason="import_opening_stock",
+            note="Opening stock seeded from product CSV import",
+            allow_negative=False,
+        )
+
     AuditLogRepository(db).log(
         action="backup.import_products",
         entity_type="product",
         user_id=current.id,
         details=(
             f"Imported products CSV from '{file.filename}' "
-            f"({created} created, {updated} updated)"
+            f"({created} created, {updated} updated) "
+            f"branch_id={target_branch_id}"
         ),
     )
     return {"success": True, "created": created, "updated": updated}

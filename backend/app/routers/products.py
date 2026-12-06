@@ -60,6 +60,9 @@ def list_products(
         if branch_row:
             target_branch_id = branch_row.id
 
+    # Enforce branch access: branch-scoped users can only see their own branch
+    _require_branch_access(db, current, target_branch_id)
+
     # Get all products first
     products = crud.get_products(db, search=search, category=category)
 

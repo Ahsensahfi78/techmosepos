@@ -159,9 +159,16 @@ async function request<T>(
   return res.json() as Promise<T>;
 }
 
-async function upload<T>(path: string, file: File): Promise<T> {
+async function upload<T>(
+  path: string,
+  file: File,
+  extraFields: Record<string, string | number | boolean> = {},
+): Promise<T> {
   const form = new FormData();
   form.append("file", file);
+  for (const [key, value] of Object.entries(extraFields)) {
+    form.append(key, String(value));
+  }
   const doFetch = (token: string | null) =>
     fetch(`${API_BASE}${path}`, {
       method: "POST",
@@ -736,10 +743,11 @@ export const api = {
     download: () => download("/backup/download", "pos-backup.db"),
     restore: (file: File) => upload<{ success: boolean; message: string }>("/backup/restore", file),
     exportProducts: () => download("/backup/export/products", "products-export.csv"),
-    importProducts: (file: File) =>
+    importProducts: (file: File, branchId?: number) =>
       upload<{ success: boolean; created: number; updated: number }>(
         "/backup/import/products",
-        file
+        file,
+        branchId !== undefined ? { branch_id: branchId } : {},
       ),
   },
   transactions: {

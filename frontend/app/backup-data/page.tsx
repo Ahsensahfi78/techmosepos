@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
 import { can } from "@/lib/nlp/permissions";
@@ -17,6 +17,9 @@ export default function BackupDataPage() {
   const importRef = useRef<HTMLInputElement>(null);
   const [restoring, setRestoring] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [branches, setBranches] = useState<{ id: number; name: string; code: string }[]>([]);
+  const [importBranchId, setImportBranchId] = useState<number | undefined>(undefined);
+  const [importBranchName, setImportBranchName] = useState<string | null>(null);
 
   async function handleDownload() {
     try {
@@ -58,7 +61,7 @@ export default function BackupDataPage() {
     if (!file) return;
     setImporting(true);
     try {
-      const res = await api.backup.importProducts(file);
+      const res = await api.backup.importProducts(file, importBranchId);
       toast(
         `Imported: ${res.created} created, ${res.updated} updated`,
         "success"
@@ -70,6 +73,40 @@ export default function BackupDataPage() {
       if (importRef.current) importRef.current.value = "";
     }
   }
+
+  // Resolve branches available for import target selection
+  useEffect(() => {
+    if (!user?.branch) {
+      setBranches([]);
+      setImportBranchId(undefined);
+      setImportBranchName(null);
+      return;
+    }
+    api.branches
+      .list()
+      .then((data) => {
+        const isAdmin = user?.role === "super_admin" || user?.role === "admin";
+        const filteredBranches = isAdmin
+          ? data
+          : data.filter((b) => b.code.toLowerCase() === user!.branch!.toLowerCase());
+        setBranches(filteredBranches);
+        const b = filteredBranches.find(
+          (x) => x.code.toLowerCase() === user!.branch!.toLowerCase()
+        );
+        if (b) {
+          setImportBranchId(b.id);
+          setImportBranchName(b.name);
+        } else {
+          setImportBranchId(undefined);
+          setImportBranchName(null);
+        }
+      })
+      .catch(() => {
+        setBranches([]);
+        setImportBranchId(undefined);
+        setImportBranchName(null);
+      });
+  }, [user?.branch, user?.role]);
 
   if (!canExport) {
     return (
@@ -150,6 +187,36 @@ export default function BackupDataPage() {
             </button>
             {canExport && (
               <>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={importBranchId ?? ""}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setImportBranchId(v ? parseInt(v, 10) : undefined);
+                      const b = branches.find((x) => x.id === (v ? parseInt(v, 10) : 0));
+                      setImportBranchName(b ? b.name : null);
+                    }}
+                    className="input"
+                  >
+                    <option value="">
+                      {branches.length === 0
+                        ? "No branches"
+                        : user?.role === "super_admin" || user?.role === "admin"
+                        ? "All branches (no stock seeding)"
+                        : "Your branch"}
+                    </option>
+                    {branches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name} ({b.code})
+                      </option>
+                    ))}
+                  </select>
+                  {importBranchName && (
+                    <span className="badge bg-slate-100 text-slate-700 text-xs px-2 py-1">
+                      Target: {importBranchName}
+                    </span>
+                  )}
+                </div>
                 <button
                   onClick={() => importRef.current?.click()}
                   disabled={importing}

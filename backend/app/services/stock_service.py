@@ -120,6 +120,9 @@ class StockService:
         if movement_type not in cls.ALLOWED_TYPES:
             raise ValueError(f"Invalid movement_type: {movement_type}")
 
+        if branch_id is None:
+            raise ValueError("branch_id is required for stock movements")
+
         # Idempotency pre-check — offline POS retries must not double-post
         if idempotency_key:
             existing = db.execute(

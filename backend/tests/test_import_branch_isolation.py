@@ -342,3 +342,244 @@ def test_cross_branch_api_access_blocked(client, db):
     products_b = res_b.json()
     product_names_b = {p["name"] for p in products_b}
     assert "Product A" not in product_names_b
+
+
+# ── Complete flow tests: Add Product -> Invoice -> Stock Deduction ──
+
+
+def test_admin_add_product_with_branch_seeds_branch_stock(client, db):
+    """Admin adds product with branch_id; BranchStock row created with correct quantity."""
+    branch_a = _make_branch(db, "klm", "Kalmunai")
+    admin = _make_user(db, "admin_klm", "klm", role="admin")
+
+    from app.schemas import ProductCreate
+    data = ProductCreate(
+        name="Test Charger",
+        sku="CHARGER-001",
+        price=1800.0,
+        stock=50,
+        category="Electronics",
+        branch_id=branch_a.id,
+    )
+    headers = _auth_header(admin)
+    res = client.post("/products", json=data.model_dump(), headers=headers)
+    assert res.status_code == 201, f"Create failed: {res.text}"
+    result = res.json()
+    assert result["id"] is not None
+
+    # Verify BranchStock row exists with correct quantity in Branch A
+    bs = (
+        db.query(models.BranchStock)
+        .filter(
+            models.BranchStock.product_id == result["id"],
+            models.BranchStock.branch_id == branch_a.id,
+        )
+        .first()
+    )
+    assert bs is not None, "BranchStock row should exist for Branch A"
+    assert bs.quantity == 50, f"Expected quantity 50, got {bs.quantity}"
+
+    # Verify Branch B has NO stock for this product
+    branch_b = _make_branch(db, "klv", "Kaluvanchikuti")
+    bs_b = (
+        db.query(models.BranchStock)
+        .filter(
+            models.BranchStock.product_id == result["id"],
+            models.BranchStock.branch_id == branch_b.id,
+        )
+        .first()
+    )
+    assert bs_b is None or bs_b.quantity == 0, "Branch B should have no stock"
+
+
+def test_admin_create_sale_deducts_from_selected_branch_only(client, db):
+    """Admin creates sale with branch_id; stock deducted only from that branch."""
+    branch_a = _make_branch(db, "klm", "Kalmunai")
+    branch_b = _make_branch(db, "klv", "Kaluvanchikuti")
+    product = _make_product(db, "Test Product", stock=0)
+    admin = _make_user(db, "admin_klm", "klm", role="admin")
+
+    # Seed stock in Branch A only
+    from app.services.stock_service import StockService
+    StockService.purchase_receipt(
+        db=db, branch_id=branch_a.id, deltas={product.id: 100}, user_id=1
+    )
+
+    from app.schemas import SaleIn, SaleItemIn
+    headers = _auth_header(admin)
+    res = client.post(
+        "/sales",
+        json={
+            "items": [{"product_id": product.id, "qty": 5, "price": 100, "item_type": "STOCK"}],
+            "payment_method": "cash",
+            "paid_amount": 500,
+            "branch_id": branch_a.id,
+        },
+        headers=headers,
+    )
+    assert res.status_code == 201, f"Sale failed: {res.text}"
+
+    # Verify stock deducted from Branch A
+    bs_a = (
+        db.query(models.BranchStock)
+        .filter(
+            models.BranchStock.product_id == product.id,
+            models.BranchStock.branch_id == branch_a.id,
+        )
+        .first()
+    )
+    assert bs_a is not None
+    assert bs_a.quantity == 95, f"Expected 95 in Branch A, got {bs_a.quantity}"
+
+    # Verify Branch B stock unchanged (0)
+    bs_b = (
+        db.query(models.BranchStock)
+        .filter(
+            models.BranchStock.product_id == product.id,
+            models.BranchStock.branch_id == branch_b.id,
+        )
+        .first()
+    )
+    assert bs_b is None or bs_b.quantity == 0, "Branch B should still have 0 stock"
+
+
+def test_sale_without_branch_id_returns_400(client, db):
+    """Admin creating sale without branch_id gets 400."""
+    admin = models.User(
+        username="admin_nobranch",
+        email="admin_nobranch@test.local",
+        full_name="Admin No Branch",
+        hashed_password=hash_password("password123"),
+        role="admin",
+        branch=None,
+        is_active=True,
+    )
+    db.add(admin)
+    db.flush()
+    headers = _auth_header(admin)
+    res = client.post(
+        "/sales",
+        json={
+            "items": [{"product_id": 1, "qty": 1, "price": 100, "item_type": "STOCK"}],
+            "payment_method": "cash",
+            "paid_amount": 100,
+        },
+        headers=headers,
+    )
+    assert res.status_code == 400, f"Expected 400, got {res.status_code}"
+    assert "branch" in res.text.lower()
+
+
+def test_insufficient_stock_rejected(client, db):
+    """Sale requesting more than available stock is rejected."""
+    branch_a = _make_branch(db, "klm", "Kalmunai")
+    product = _make_product(db, "Low Stock Item", stock=0)
+    admin = _make_user(db, "admin_low", "klm", role="admin")
+
+    # Seed only 3 units in Branch A
+    from app.services.stock_service import StockService
+    StockService.purchase_receipt(
+        db=db, branch_id=branch_a.id, deltas={product.id: 3}, user_id=1
+    )
+
+    from app.schemas import SaleIn, SaleItemIn
+    headers = _auth_header(admin)
+    res = client.post(
+        "/sales",
+        json={
+            "items": [{"product_id": product.id, "qty": 5, "price": 100, "item_type": "STOCK"}],
+            "payment_method": "cash",
+            "paid_amount": 500,
+            "branch_id": branch_a.id,
+        },
+        headers=headers,
+    )
+    assert res.status_code == 400, f"Expected 400 for insufficient stock, got {res.status_code}"
+    assert "stock" in res.text.lower() or "insufficient" in res.text.lower()
+
+    # Verify stock was NOT deducted (atomic rollback)
+    bs_a = (
+        db.query(models.BranchStock)
+        .filter(
+            models.BranchStock.product_id == product.id,
+            models.BranchStock.branch_id == branch_a.id,
+        )
+        .first()
+    )
+    assert bs_a.quantity == 3, f"Stock should remain 3 after failed sale, got {bs_a.quantity}"
+
+
+def test_branch_scoped_user_sees_only_own_branch_products(client, db):
+    """Branch-scoped user's product list shows only their branch's products."""
+    branch_a = _make_branch(db, "klm", "Kalmunai")
+    branch_b = _make_branch(db, "klv", "Kaluvanchikuti")
+    product_a = _make_product(db, "Product A", stock=0)
+    product_b = _make_product(db, "Product B", stock=0)
+
+    from app.services.stock_service import StockService
+    StockService.purchase_receipt(db=db, branch_id=branch_a.id, deltas={product_a.id: 100}, user_id=1)
+    StockService.purchase_receipt(db=db, branch_id=branch_b.id, deltas={product_b.id: 100}, user_id=1)
+
+    user_a = _make_user(db, "cashier_klm", "klm")
+    headers = _auth_header(user_a)
+
+    res = client.get(f"/products?branch_id={branch_a.id}", headers=headers)
+    assert res.status_code == 200
+    products = res.json()
+    product_names = {p["name"] for p in products}
+    assert "Product A" in product_names
+    assert "Product B" not in product_names
+
+    # Verify stock shown is branch-specific
+    product_a_data = next(p for p in products if p["name"] == "Product A")
+    assert product_a_data["stock"] == 100, f"Expected stock 100, got {product_a_data['stock']}"
+
+
+def test_stock_service_apply_requires_branch_id(db):
+    """StockService.apply() raises ValueError when branch_id is None."""
+    from app.services.stock_service import StockService
+    try:
+        StockService.apply(
+            db=db,
+            branch_id=None,
+            deltas={1: -5},
+            movement_type="sale",
+        )
+        assert False, "Expected ValueError for None branch_id"
+    except ValueError as e:
+        assert "branch_id is required" in str(e)
+
+
+def test_stock_page_reads_from_branch_stock(client, db):
+    """Stock page endpoint returns BranchStock data filtered by branch."""
+    branch_a = _make_branch(db, "klm", "Kalmunai")
+    branch_b = _make_branch(db, "klv", "Kaluvanchikuti")
+    product = _make_product(db, "Stock Test Product", stock=0)
+    admin = _make_user(db, "admin_stock", "klm", role="admin")
+
+    # Seed different quantities in each branch
+    from app.services.stock_service import StockService
+    StockService.purchase_receipt(
+        db=db, branch_id=branch_a.id, deltas={product.id: 42}, user_id=1
+    )
+    StockService.purchase_receipt(
+        db=db, branch_id=branch_b.id, deltas={product.id: 7}, user_id=1
+    )
+
+    headers = _auth_header(admin)
+
+    # Query Branch A stocks
+    res_a = client.get(f"/branches/{branch_a.id}/stocks", headers=headers)
+    assert res_a.status_code == 200
+    stocks_a = res_a.json()
+    product_stocks_a = [s for s in stocks_a if s["product_id"] == product.id]
+    assert len(product_stocks_a) == 1
+    assert product_stocks_a[0]["quantity"] == 42
+
+    # Query Branch B stocks
+    res_b = client.get(f"/branches/{branch_b.id}/stocks", headers=headers)
+    assert res_b.status_code == 200
+    stocks_b = res_b.json()
+    product_stocks_b = [s for s in stocks_b if s["product_id"] == product.id]
+    assert len(product_stocks_b) == 1
+    assert product_stocks_b[0]["quantity"] == 7

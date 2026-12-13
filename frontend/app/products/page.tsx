@@ -374,8 +374,8 @@ export default function ProductsPage() {
     };
     // Only admins can explicitly choose a branch; branch-scoped users are
     // resolved server-side from their account.
-    if (isAdmin && form.branch_id.trim()) {
-      payload.branch_id = parseInt(form.branch_id, 10);
+    if (isAdmin) {
+      payload.branch_id = form.branch_id.trim() ? parseInt(form.branch_id, 10) : undefined;
     }
     setSaving(true);
     try {

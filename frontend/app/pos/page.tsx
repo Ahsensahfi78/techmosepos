@@ -1202,6 +1202,7 @@ export default function PosPage() {
       payment_method: payments ? undefined : method,
       payments,
       loyalty_points_used: effectivePoints,
+      ...(branchId !== undefined ? { branch_id: branchId } : {}),
     };
     const collected = payments
       ? payments.reduce((s, p) => s + p.amount, 0)

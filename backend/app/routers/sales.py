@@ -149,23 +149,34 @@ async def create_sale(
     current: models.User = Depends(require_permission("sales.create")),
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
-    # Branch resolved server-side from the authenticated user — never from payload.
-    branch_code = current.branch
-        
-    # current.branch is a string (e.g. "kalmunai"); resolve to branch id (case-insensitive)
-    branch_row = (
-        db.query(models.Branch).filter(models.Branch.code.ilike(branch_code)).first()
-    ) if branch_code and current.role not in ("super_admin", "admin") else None
-    if not branch_row and current.role not in ("super_admin", "admin"):
-        raise HTTPException(
-            status_code=400,
-            detail="No branch assigned to this user. Contact an administrator.",
-        )
+    # Branch resolved server-side. Branch-scoped users use their own branch;
+    # admins may specify branch_id in the payload.
+    if current.role in ("super_admin", "admin"):
+        branch_id = data.branch_id
+        if branch_id is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Admin must specify branch_id for the sale.",
+            )
+        branch_row = db.get(models.Branch, branch_id)
+        if branch_row is None:
+            raise HTTPException(status_code=400, detail="Branch not found.")
+    else:
+        branch_code = current.branch
+        branch_row = (
+            db.query(models.Branch).filter(models.Branch.code.ilike(branch_code)).first()
+        ) if branch_code else None
+        if not branch_row:
+            raise HTTPException(
+                status_code=400,
+                detail="No branch assigned to this user. Contact an administrator.",
+            )
+        branch_id = branch_row.id
     sale = sales_service.create_sale(
         db,
         data,
         user_id=current.id,
-        branch_id=branch_row.id if branch_row else None,
+        branch_id=branch_id,
         idempotency_key=idempotency_key,
     )
     AuditLogRepository(db).log(

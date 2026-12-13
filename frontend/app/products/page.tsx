@@ -66,19 +66,25 @@ export default function ProductsPage() {
 
   // Resolve user's branch code to branch_id for branch-scoped stock
   useEffect(() => {
-    if (!user?.branch) {
-      setBranchId(undefined);
-      setBranchName(null);
-      setBranches([]);
-      return;
-    }
     api.branches
       .list()
       .then((data) => {
+        setBranches(data);
         const isAdmin = user?.role === "super_admin" || user?.role === "admin";
+        if (!user?.branch) {
+          // Admin or user without branch: all branches available for selection
+          // Default to first branch if available
+          if (data.length > 0) {
+            setBranchId(data[0].id);
+            setBranchName(data[0].name);
+          } else {
+            setBranchId(undefined);
+            setBranchName(null);
+          }
+          return;
+        }
         // Branch-scoped users only see their own branch
         const filteredBranches = isAdmin ? data : data.filter((b) => b.code.toLowerCase() === user!.branch!.toLowerCase());
-        setBranches(filteredBranches);
         const b = filteredBranches.find((x) => x.code.toLowerCase() === user!.branch!.toLowerCase());
         if (b) {
           setBranchId(b.id);
@@ -89,9 +95,9 @@ export default function ProductsPage() {
         }
       })
       .catch(() => {
+        setBranches([]);
         setBranchId(undefined);
         setBranchName(null);
-        setBranches([]);
       });
   }, [user?.branch, user?.role]);
 

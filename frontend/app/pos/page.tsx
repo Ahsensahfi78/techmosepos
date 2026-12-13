@@ -104,18 +104,34 @@ export default function PosPage() {
 
   const [branchId, setBranchId] = useState<number | undefined>(undefined);
   const [branchName, setBranchName] = useState<string | null>(null);
+  const [branches, setBranches] = useState<{ id: number; name: string; code: string }[]>([]);
   const { products, connected, applyOptimisticStock } = useStock(branchId);
 
   // Resolve user's branch code to branch_id for branch-scoped stock
   useEffect(() => {
     if (!user?.branch) {
-      setBranchId(undefined);
-      setBranchName(null);
+      // Admin or user without branch: load all branches for manual selection
+      api.branches
+        .list()
+        .then((data) => {
+          setBranches(data);
+          // Admins must pick a branch manually; default to first branch if available
+          if (data.length > 0) {
+            setBranchId(data[0].id);
+            setBranchName(data[0].name);
+          }
+        })
+        .catch(() => {
+          setBranches([]);
+          setBranchId(undefined);
+          setBranchName(null);
+        });
       return;
     }
     api.branches
       .list()
       .then((data) => {
+        setBranches(data);
         const isAdmin = user?.role === "super_admin" || user?.role === "admin";
         const filteredBranches = isAdmin
           ? data
@@ -130,6 +146,7 @@ export default function PosPage() {
         }
       })
       .catch(() => {
+        setBranches([]);
         setBranchId(undefined);
         setBranchName(null);
       });
@@ -1529,6 +1546,38 @@ export default function PosPage() {
           >
             📱 EZ Cash
           </button>
+          <div className="flex items-center gap-2">
+            <label className="text-xs font-medium text-slate-600 hidden sm:block">
+              Branch:
+            </label>
+            <select
+              value={branchId ?? ""}
+              onChange={(e) => {
+                const v = e.target.value;
+                const bid = v ? parseInt(v, 10) : undefined;
+                setBranchId(bid);
+                const b = branches.find((x) => x.id === bid);
+                setBranchName(b ? b.name : null);
+              }}
+              className="input input-sm bg-white text-slate-900"
+            >
+              <option value="">
+                {branches.length === 0
+                  ? "No branches"
+                  : "Select branch (required for admin)"}
+              </option>
+              {branches.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name} ({b.code})
+                </option>
+              ))}
+            </select>
+            {branchName && (
+              <span className="badge bg-primary-50 text-primary-700 text-xs px-2 py-1 ring-1 ring-primary-200">
+                {branchName}
+              </span>
+            )}
+          </div>
           <button
             onClick={() => setHelpOpen(true)}
             className="badge bg-slate-900 text-white"

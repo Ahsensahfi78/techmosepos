@@ -105,6 +105,7 @@ export default function PosPage() {
   const [branchId, setBranchId] = useState<number | undefined>(undefined);
   const [branchName, setBranchName] = useState<string | null>(null);
   const [branches, setBranches] = useState<{ id: number; name: string; code: string }[]>([]);
+  const isAdmin = user?.role === "super_admin" || user?.role === "admin";
   const { products, connected, applyOptimisticStock } = useStock(branchId);
 
   // Resolve user's branch code to branch_id for branch-scoped stock
@@ -752,6 +753,12 @@ export default function PosPage() {
         }
         if (cartInvalid) {
           toast("Some quantities exceed stock — fix them before checkout", "error");
+          return;
+        }
+        // Admin users must select a branch before invoicing
+        const isAdmin = user?.role === "super_admin" || user?.role === "admin";
+        if (isAdmin && branchId === undefined) {
+          toast("Select a branch before invoicing.", "error");
           return;
         }
         if (action.method) setMethod(action.method);
@@ -1575,6 +1582,11 @@ export default function PosPage() {
             {branchName && (
               <span className="badge bg-primary-50 text-primary-700 text-xs px-2 py-1 ring-1 ring-primary-200">
                 {branchName}
+              </span>
+            )}
+            {isAdmin && branchId === undefined && (
+              <span className="badge bg-red-50 text-red-700 text-xs px-2 py-1 ring-1 ring-red-200">
+                Branch required
               </span>
             )}
           </div>

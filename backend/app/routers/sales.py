@@ -149,29 +149,41 @@ async def create_sale(
     current: models.User = Depends(require_permission("sales.create")),
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
-    # Branch resolved server-side. Branch-scoped users use their own branch;
-    # admins may specify branch_id in the payload.
-    if current.role in ("super_admin", "admin"):
+    # Branch resolved server-side — NEVER trusted from request payload for
+    # branch-scoped users. Admins must explicitly choose a branch.
+    is_admin = current.role in ("super_admin", "admin")
+
+    if is_admin:
+        # Admin must specify which branch they are invoicing from.
         branch_id = data.branch_id
         if branch_id is None:
             raise HTTPException(
                 status_code=400,
-                detail="Admin must specify branch_id for the sale.",
+                detail="Select a branch before invoicing.",
             )
         branch_row = db.get(models.Branch, branch_id)
-        if branch_row is None:
-            raise HTTPException(status_code=400, detail="Branch not found.")
+        if branch_row is None or not branch_row.is_active:
+            raise HTTPException(status_code=400, detail="Invalid or inactive branch.")
     else:
-        branch_code = current.branch
-        branch_row = (
-            db.query(models.Branch).filter(models.Branch.code.ilike(branch_code)).first()
-        ) if branch_code else None
-        if not branch_row:
+        # Branch-scoped users (cashier, manager) always invoice from their own
+        # assigned branch. Any branch_id in the request is ignored.
+        if not current.branch:
             raise HTTPException(
                 status_code=400,
-                detail="No branch assigned to this user. Contact an administrator.",
+                detail="No branch assigned to your user account. Contact an administrator to assign a branch.",
+            )
+        branch_row = (
+            db.query(models.Branch)
+            .filter(models.Branch.code.ilike(current.branch))
+            .first()
+        )
+        if branch_row is None or not branch_row.is_active:
+            raise HTTPException(
+                status_code=400,
+                detail="Your assigned branch is inactive. Contact an administrator.",
             )
         branch_id = branch_row.id
+
     sale = sales_service.create_sale(
         db,
         data,

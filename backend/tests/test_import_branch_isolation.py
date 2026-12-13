@@ -583,3 +583,190 @@ def test_stock_page_reads_from_branch_stock(client, db):
     product_stocks_b = [s for s in stocks_b if s["product_id"] == product.id]
     assert len(product_stocks_b) == 1
     assert product_stocks_b[0]["quantity"] == 7
+
+
+# ── Additional required tests ──
+
+
+def test_cashier_with_assigned_branch_invoices_success(client, db):
+    """Cashier with assigned branch invoices → succeeds, stock deducted from that branch only."""
+    branch_a = _make_branch(db, "klm", "Kalmunai")
+    branch_b = _make_branch(db, "klv", "Kaluvanchikuti")
+    product = _make_product(db, "Cashier Product", stock=0)
+    cashier = _make_user(db, "cashier_klm", "klm", role="cashier")
+
+    # Seed stock in Branch A only
+    from app.services.stock_service import StockService
+    StockService.purchase_receipt(
+        db=db, branch_id=branch_a.id, deltas={product.id: 100}, user_id=1
+    )
+
+    from app.schemas import SaleIn, SaleItemIn
+    headers = _auth_header(cashier)
+    res = client.post(
+        "/sales",
+        json={
+            "items": [{"product_id": product.id, "qty": 5, "price": 100, "item_type": "STOCK"}],
+            "payment_method": "cash",
+            "paid_amount": 500,
+            # Cashier does NOT send branch_id — backend uses their assigned branch
+        },
+        headers=headers,
+    )
+    assert res.status_code == 201, f"Sale failed: {res.text}"
+
+    # Verify stock deducted from Branch A (cashier's assigned branch)
+    bs_a = (
+        db.query(models.BranchStock)
+        .filter(
+            models.BranchStock.product_id == product.id,
+            models.BranchStock.branch_id == branch_a.id,
+        )
+        .first()
+    )
+    assert bs_a is not None
+    assert bs_a.quantity == 95, f"Expected 95 in Branch A, got {bs_a.quantity}"
+
+    # Verify Branch B stock unchanged (0)
+    bs_b = (
+        db.query(models.BranchStock)
+        .filter(
+            models.BranchStock.product_id == product.id,
+            models.BranchStock.branch_id == branch_b.id,
+        )
+        .first()
+    )
+    assert bs_b is None or bs_b.quantity == 0, "Branch B should still have 0 stock"
+
+
+def test_cashier_with_null_branch_blocked(client, db):
+    """Cashier with null branch → clear error, no invoice created."""
+    # Create a cashier with NO branch assigned
+    cashier = models.User(
+        username="cashier_nobranch",
+        email="cashier_nobranch@test.local",
+        full_name="Cashier No Branch",
+        hashed_password=hash_password("password123"),
+        role="cashier",
+        branch=None,
+        is_active=True,
+    )
+    db.add(cashier)
+    db.flush()
+
+    headers = _auth_header(cashier)
+    res = client.post(
+        "/sales",
+        json={
+            "items": [{"product_id": 1, "qty": 1, "price": 100, "item_type": "STOCK"}],
+            "payment_method": "cash",
+            "paid_amount": 100,
+        },
+        headers=headers,
+    )
+    assert res.status_code == 400, f"Expected 400, got {res.status_code}"
+    assert "branch" in res.text.lower()
+
+
+def test_cashier_sends_wrong_branch_id_ignored(client, db):
+    """Cashier sends a different branch_id in request → ignored, never deducts from another branch."""
+    branch_a = _make_branch(db, "klm", "Kalmunai")
+    branch_b = _make_branch(db, "klv", "Kaluvanchikuti")
+    product = _make_product(db, "Cashier Product 2", stock=0)
+    cashier = _make_user(db, "cashier_klm2", "klm", role="cashier")
+
+    # Seed stock in Branch A (cashier's assigned branch) only
+    from app.services.stock_service import StockService
+    StockService.purchase_receipt(
+        db=db, branch_id=branch_a.id, deltas={product.id: 100}, user_id=1
+    )
+    # Branch B has no stock for this product
+
+    headers = _auth_header(cashier)
+    # Cashier tries to specify Branch B (not their branch) in the request
+    res = client.post(
+        "/sales",
+        json={
+            "items": [{"product_id": product.id, "qty": 5, "price": 100, "item_type": "STOCK"}],
+            "payment_method": "cash",
+            "paid_amount": 500,
+            "branch_id": branch_b.id,  # Cashier's request — should be IGNORED
+        },
+        headers=headers,
+    )
+    assert res.status_code == 201, f"Sale failed: {res.text}"
+
+    # Verify stock deducted from Branch A (cashier's ACTUAL branch), NOT Branch B
+    bs_a = (
+        db.query(models.BranchStock)
+        .filter(
+            models.BranchStock.product_id == product.id,
+            models.BranchStock.branch_id == branch_a.id,
+        )
+        .first()
+    )
+    assert bs_a is not None
+    assert bs_a.quantity == 95, f"Expected 95 in Branch A (cashier's branch), got {bs_a.quantity}"
+
+    # Verify Branch B stock still 0 (cashier cannot deduct from another branch)
+    bs_b = (
+        db.query(models.BranchStock)
+        .filter(
+            models.BranchStock.product_id == product.id,
+            models.BranchStock.branch_id == branch_b.id,
+        )
+        .first()
+    )
+    assert bs_b is None or bs_b.quantity == 0, "Branch B should still have 0 stock"
+
+
+def test_old_admin_after_transfer_behaves_as_cashier(client, db):
+    """After admin power transferred, old admin (now cashier) uses their own branch."""
+    branch_a = _make_branch(db, "klm", "Kalmunai")
+    branch_b = _make_branch(db, "klv", "Kaluvanchikuti")
+    product = _make_product(db, "Transferred Product", stock=0)
+
+    # Old admin is now a cashier assigned to Branch A
+    old_admin = models.User(
+        username="old_admin_now_cashier",
+        email="old_admin@test.local",
+        full_name="Old Admin Now Cashier",
+        hashed_password=hash_password("password123"),
+        role="cashier",  # Downgraded from admin to cashier
+        branch="klm",    # Assigned to Kalmunai branch
+        is_active=True,
+    )
+    db.add(old_admin)
+    db.flush()
+
+    # Seed stock in Branch A only
+    from app.services.stock_service import StockService
+    StockService.purchase_receipt(
+        db=db, branch_id=branch_a.id, deltas={product.id: 100}, user_id=1
+    )
+
+    headers = _auth_header(old_admin)
+    res = client.post(
+        "/sales",
+        json={
+            "items": [{"product_id": product.id, "qty": 3, "price": 100, "item_type": "STOCK"}],
+            "payment_method": "cash",
+            "paid_amount": 300,
+            # No branch_id sent — cashier uses their assigned branch
+        },
+        headers=headers,
+    )
+    assert res.status_code == 201, f"Sale failed: {res.text}"
+
+    # Verify stock deducted from Branch A (old admin's assigned branch as cashier)
+    bs_a = (
+        db.query(models.BranchStock)
+        .filter(
+            models.BranchStock.product_id == product.id,
+            models.BranchStock.branch_id == branch_a.id,
+        )
+        .first()
+    )
+    assert bs_a is not None
+    assert bs_a.quantity == 97, f"Expected 97 in Branch A, got {bs_a.quantity}"
+

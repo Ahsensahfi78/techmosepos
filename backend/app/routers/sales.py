@@ -79,36 +79,58 @@ def _return_out(r: models.SaleReturn) -> schemas.SaleReturnOut:
     )
 
 
-async def _broadcast_sale(sale: models.Sale) -> None:
+async def _broadcast_sale(sale: models.Sale, db: Session) -> None:
     for item in sale.items:
         if not item.product:
             continue
+        # Send branch-specific stock, not cross-branch products.stock aggregate
+        bs = (
+            db.query(models.BranchStock)
+            .filter(
+                models.BranchStock.product_id == item.product.id,
+                models.BranchStock.branch_id == sale.branch_id,
+            )
+            .first()
+        )
+        branch_stock_qty = bs.quantity if bs else 0
         await manager.broadcast(
             {
                 "type": "stock_update",
+                "branch_id": sale.branch_id,
                 "product": {
                     "id": item.product.id,
                     "name": item.product.name,
                     "price": item.product.price,
-                    "stock": item.product.stock,
+                    "stock": branch_stock_qty,
                     "category": item.product.category,
                 },
             }
         )
 
 
-async def _broadcast_return(ret: models.SaleReturn) -> None:
+async def _broadcast_return(ret: models.SaleReturn, db: Session) -> None:
     for item in ret.items:
         if not item.product:
             continue
+        # Send branch-specific stock from the original sale's branch
+        bs = (
+            db.query(models.BranchStock)
+            .filter(
+                models.BranchStock.product_id == item.product.id,
+                models.BranchStock.branch_id == ret.branch_id,
+            )
+            .first()
+        )
+        branch_stock_qty = bs.quantity if bs else 0
         await manager.broadcast(
             {
                 "type": "stock_update",
+                "branch_id": ret.branch_id,
                 "product": {
                     "id": item.product.id,
                     "name": item.product.name,
                     "price": item.product.price,
-                    "stock": item.product.stock,
+                    "stock": branch_stock_qty,
                     "category": item.product.category,
                 },
             }
@@ -198,7 +220,7 @@ async def create_sale(
         user_id=current.id,
         details=f"Sale #{sale.id} total {sale.total}",
     )
-    await _broadcast_sale(sale)
+    await _broadcast_sale(sale, db)
     return _sale_out(db, sale)
 
 
@@ -290,7 +312,7 @@ async def create_sale_return(
         user_id=current.id,
         details=f"Return {ret.return_number} on sale #{sale_id} total {ret.total}",
     )
-    await _broadcast_return(ret)
+    await _broadcast_return(ret, db)
     return _return_out(ret)
 
 

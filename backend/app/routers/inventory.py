@@ -56,18 +56,29 @@ def _out(a: models.StockAdjustment) -> schemas.StockAdjustmentOut:
     )
 
 
-async def _broadcast_adjustment(items) -> None:
+async def _broadcast_adjustment(items, branch_id: int, db: Session) -> None:
     for item in items:
         if item.product is None:
             continue
+        # Send branch-specific stock, not cross-branch products.stock aggregate
+        bs = (
+            db.query(models.BranchStock)
+            .filter(
+                models.BranchStock.product_id == item.product.id,
+                models.BranchStock.branch_id == branch_id,
+            )
+            .first()
+        )
+        branch_stock_qty = bs.quantity if bs else 0
         await manager.broadcast(
             {
                 "type": "stock_update",
+                "branch_id": branch_id,
                 "product": {
                     "id": item.product.id,
                     "name": item.product.name,
                     "price": item.product.price,
-                    "stock": item.product.stock,
+                    "stock": branch_stock_qty,
                     "category": item.product.category,
                 },
             }
@@ -166,7 +177,7 @@ async def create_adjustment(
         user_id=current.id,
         details=f"Stock adjustment {adjustment.reference} ({adjustment.reason})",
     )
-    await _broadcast_adjustment(adjustment.items)
+    await _broadcast_adjustment(adjustment.items, adjustment.branch_id, db)
     return _out(adjustment)
 
 
@@ -299,14 +310,37 @@ async def create_restock(
         except Exception:
             db.execute(text("ROLLBACK"))
             raise
-    except InsufficientStockException as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Insufficient stock context for '{exc.product_name}' at branch "
-                f"{exc.branch_id}: {exc}"
-            ),
-        )
+    except Exception:
+        raise
+
+    # Broadcast stock_update for each restocked product/branch so POS pages
+    # refresh their product stock. Uses branch-specific quantity, not the
+    # cross-branch products.stock aggregate.
+    for alloc in data.allocations:
+        for line in alloc.items:
+            product = _get_product(db, line.product_id)
+            bs = (
+                db.query(models.BranchStock)
+                .filter(
+                    models.BranchStock.product_id == line.product_id,
+                    models.BranchStock.branch_id == alloc.branch_id,
+                )
+                .first()
+            )
+            branch_stock_qty = bs.quantity if bs else 0
+            await manager.broadcast(
+                {
+                    "type": "stock_update",
+                    "branch_id": alloc.branch_id,
+                    "product": {
+                        "id": product.id,
+                        "name": product.name,
+                        "price": product.price,
+                        "stock": branch_stock_qty,
+                        "category": product.category,
+                    },
+                }
+            )
 
     return schemas.RestockOut(
         reference=data.reference or "restock",

@@ -8,6 +8,7 @@ import type { Product } from "@/lib/types";
 
 interface StockMessage {
   type: string;
+  branch_id?: number;
   products?: Product[];
   product?: Product;
   id?: number;
@@ -68,6 +69,10 @@ export function useStock(branchId?: number) {
             saveCatalog(data.products);
           }
         } else if (data.type === "stock_update" && data.product) {
+          // Only apply stock updates for the current branch (or no branch filter)
+          if (data.branch_id !== undefined && branchId !== undefined && data.branch_id !== branchId) {
+            return;
+          }
           setProducts((prev) => {
             const exists = prev.some((p) => p.id === data.product!.id);
             const next = exists

@@ -455,7 +455,7 @@ class SaleItemOut(BaseModel):
 
 class SaleOut(BaseModel):
     id: int
-    branch_id: int
+    branch_id: Optional[int] = None
     customer_id: Optional[int] = None
     customer_name: Optional[str] = None
     status: str

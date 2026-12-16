@@ -106,7 +106,7 @@ export default function PosPage() {
   const [branchName, setBranchName] = useState<string | null>(null);
   const [branches, setBranches] = useState<{ id: number; name: string; code: string }[]>([]);
   const isAdmin = user?.role === "super_admin" || user?.role === "admin";
-  const { products, connected, applyOptimisticStock } = useStock(branchId);
+  const { products, connected, applyOptimisticStock, refetch } = useStock(branchId);
 
   // Resolve user's branch code to branch_id for branch-scoped stock
   useEffect(() => {
@@ -266,6 +266,21 @@ export default function PosPage() {
       window.removeEventListener("offline", off);
     };
   }, []);
+
+  // Re-fetch branch-specific products when the page regains focus so stock
+  // updates made on other pages (e.g. Products restock) are reflected.
+  useEffect(() => {
+    if (branchId === undefined) return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refetch();
+      }
+    };
+    window.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [branchId, refetch]);
 
   const offline = !connected || !browserOnline;
 

@@ -153,7 +153,7 @@ async def test_broadcast_sale_handles_custom_items_without_error(db):
     branch_id = _make_branch(db)
     sale = sales_service.create_sale(db, sale_in, user_id=None, branch_id=branch_id)
     # This should execute cleanly without crashing
-    await _broadcast_sale(sale)
+    await _broadcast_sale(sale, db)
 
 
 def test_receipt_layout_with_custom_items():

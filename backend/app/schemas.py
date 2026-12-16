@@ -392,6 +392,7 @@ class ProductUpdate(BaseModel):
     is_active: Optional[bool] = None
     track_imei: Optional[bool] = None
     warranty_months: Optional[int] = Field(default=None, ge=0)
+    branch_id: Optional[int] = Field(default=None, description="Required for admins when updating stock: target branch_id")
 
 
 class ProductOut(ProductBase):

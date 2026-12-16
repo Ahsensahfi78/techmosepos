@@ -160,20 +160,46 @@ async def update_product(
     if product is None:
         raise HTTPException(status_code=404, detail="Product not found")
 
-    # Branch-scoped users can only edit products stocked in their own branch
-    # (quantity must be > 0 — a product with zero stock in your branch is not
-    # yours to edit).
-    user_branch_id = _resolve_user_branch(db, current)
-    if user_branch_id is not None:
-        bs = (
+    # Resolve target branch for stock updates
+    is_admin = current.role in ("super_admin", "admin")
+    if is_admin:
+        # Admins must specify branch_id when updating stock
+        target_branch_id = data.branch_id
+        if target_branch_id is None and "stock" in data.model_dump(exclude_unset=True):
+            raise HTTPException(
+                status_code=400,
+                detail="branch_id is required when updating stock as admin",
+            )
+        if target_branch_id is not None:
+            branch = db.get(models.Branch, target_branch_id)
+            if branch is None or not branch.is_active:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or inactive branch",
+                )
+    else:
+        # Branch-scoped users: resolve from their assigned branch
+        branch_code = current.branch
+        branch_row = (
+            db.query(models.Branch).filter(models.Branch.code.ilike(branch_code)).first()
+        ) if branch_code else None
+        if not branch_row:
+            raise HTTPException(
+                status_code=400,
+                detail="No branch assigned to your user account",
+            )
+        target_branch_id = branch_row.id
+
+        # Branch-scoped users can only edit products stocked in their own branch
+        bs_check = (
             db.query(models.BranchStock)
             .filter(
                 models.BranchStock.product_id == product_id,
-                models.BranchStock.branch_id == user_branch_id,
+                models.BranchStock.branch_id == target_branch_id,
             )
             .first()
         )
-        if bs is None:
+        if bs_check is None:
             raise HTTPException(
                 status_code=403,
                 detail="You can only edit products stocked in your own branch",
@@ -181,26 +207,34 @@ async def update_product(
 
     # Stock exists only at (product × branch).  When stock is edited, sync the
     # branch_stocks row so products.stock (derived aggregate via trigger) stays
-    # consistent.  Branch-scoped users can only adjust stock for products that
-    # already exist in their branch with quantity > 0.
+    # consistent.
     payload = data.model_dump(exclude_unset=True)
-    if "stock" in payload and user_branch_id is not None:
+    if "stock" in payload and target_branch_id is not None:
         bs = (
             db.query(models.BranchStock)
             .filter(
                 models.BranchStock.product_id == product_id,
-                models.BranchStock.branch_id == user_branch_id,
+                models.BranchStock.branch_id == target_branch_id,
             )
             .first()
         )
         if bs is None:
-            raise HTTPException(
-                status_code=403,
-                detail="You can only adjust stock for products in your own branch",
+            # Lazy-create branch_stock row for this product/branch
+            bs = models.BranchStock(
+                product_id=product_id,
+                branch_id=target_branch_id,
+                quantity=int(payload["stock"] or 0),
+                reserved_quantity=0,
+                avg_cost=0.0,
+                last_movement_at=datetime.utcnow(),
+                created_at=datetime.utcnow(),
+                updated_at=datetime.utcnow(),
             )
-        bs.quantity = int(payload["stock"] or 0)
-        bs.updated_at = datetime.utcnow()
-        db.add(bs)
+            db.add(bs)
+        else:
+            bs.quantity = int(payload["stock"] or 0)
+            bs.updated_at = datetime.utcnow()
+            db.add(bs)
         db.commit()
 
     product = crud.update_product(db, product_id, data)

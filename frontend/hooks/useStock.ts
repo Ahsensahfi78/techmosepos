@@ -20,25 +20,23 @@ function wsUrl(): string {
 }
 
 export function useStock(branchId?: number) {
-  const [products, setProducts] = useState<Product[]>(
-    () => loadCatalog() ?? []
-  );
+  const [products, setProducts] = useState<Product[]>(() => loadCatalog() ?? []);
   const [connected, setConnected] = useState(false);
   const [lastEvent, setLastEvent] = useState<string>("");
   const [branchLabel, setBranchLabel] = useState<string | null>(null);
+  const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
+    setMounted(true);
     let ws: WebSocket | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
-    let mounted = true;
 
     const connect = () => {
       ws = new WebSocket(wsUrl());
 
       ws.onopen = () => {
         setConnected(true);
-        // When a branch is set, fetch branch-specific products via REST API
-        if (branchId !== undefined && mounted) {
+        if (branchId !== undefined) {
           api.products
             .list(branchId)
             .then((data) => {
@@ -48,7 +46,7 @@ export function useStock(branchId?: number) {
               }
             })
             .catch(() => {
-              // Fall back to WebSocket sync if REST fails
+              /* Fall back to WebSocket sync if REST fails */
             });
         }
       };
@@ -63,13 +61,11 @@ export function useStock(branchId?: number) {
       ws.onmessage = (event) => {
         const data = JSON.parse(event.data) as StockMessage;
         if (data.type === "sync" && data.products) {
-          // WebSocket sync sends global products; only apply if no branch filter
           if (branchId === undefined && mounted) {
             setProducts(data.products);
             saveCatalog(data.products);
           }
         } else if (data.type === "stock_update" && data.product) {
-          // Only apply stock updates for the current branch (or no branch filter)
           if (data.branch_id !== undefined && branchId !== undefined && data.branch_id !== branchId) {
             return;
           }
@@ -97,16 +93,28 @@ export function useStock(branchId?: number) {
 
     connect();
     return () => {
-      mounted = false;
+      setMounted(false);
       if (retry) clearTimeout(retry);
       ws?.close();
     };
   }, [branchId]);
 
+  const refetch = useCallback(async () => {
+    if (branchId === undefined) return;
+    try {
+      const data = await api.products.list(branchId);
+      if (mounted) {
+        setProducts(data);
+        saveCatalog(data);
+      }
+    } catch {
+      /* ignore refetch errors */
+    }
+  }, [branchId, mounted]);
+
   // Resolve branch label from branchId if available
   useEffect(() => {
     if (branchId !== undefined) {
-      // Try to find branch name from products or keep null
       // Branch label is set externally via the Products page
     }
   }, [branchId]);
@@ -119,5 +127,5 @@ export function useStock(branchId?: number) {
     );
   }, []);
 
-  return { products, connected, lastEvent, applyOptimisticStock, branchLabel };
+  return { products, connected, lastEvent, applyOptimisticStock, branchLabel, refetch };
 }

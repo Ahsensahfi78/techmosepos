@@ -400,6 +400,40 @@ def _cleanup_branch_stocks(engine: Engine) -> None:
         )
 
 
+def _cleanup_duplicate_branch_stocks(engine: Engine) -> None:
+    """Remove duplicate branch_stocks rows and reset negative quantities.
+
+    Older installs (before the unique index on (product_id, branch_id) was
+    added) may have duplicate rows for the same product+branch. Keep the row
+    with the latest updated_at, delete the rest. Also reset negative
+    quantities to 0.
+    """
+    inspector = inspect(engine)
+    if "branch_stocks" not in inspector.get_table_names():
+        return
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE branch_stocks SET quantity = 0 WHERE quantity < 0")
+        )
+        conn.execute(
+            text(
+                """
+                DELETE FROM branch_stocks
+                WHERE id NOT IN (
+                    SELECT id FROM (
+                        SELECT id, ROW_NUMBER() OVER (
+                            PARTITION BY product_id, branch_id
+                            ORDER BY updated_at DESC, id DESC
+                        ) AS rn
+                        FROM branch_stocks
+                    )
+                    WHERE rn = 1
+                )
+                """
+            )
+        )
+
+
 def _fix_previous_quantity_column(engine: Engine) -> None:
     """Ensure stock_movements.previous_quantity exists with a default of 0.
 
@@ -910,6 +944,7 @@ def run_migrations(engine: Engine) -> None:
     _seed_warehouse_branch(engine)
     _init_branch_stocks(engine)  # no longer copies products into branches
     _cleanup_branch_stocks(engine)  # reset leaked cross-branch stock to 0
+    _cleanup_duplicate_branch_stocks(engine)  # remove duplicate rows, fix negatives
     _fix_previous_quantity_column(engine)  # ensure column has DEFAULT 0
     # NOTE: _backfill_opening_movements is NOT called here. It must be run
     # explicitly via the backfill CLI command after the user confirms which
